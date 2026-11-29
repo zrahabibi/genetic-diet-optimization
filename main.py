@@ -1,5 +1,21 @@
+"""Daily diet optimisation with a genetic algorithm written from scratch.
 
+The diet is a list of food amounts in grams. The goal is to keep the glycemic load
+(GL) and the cost low while meeting daily nutritional constraints.
+
+How the three parts fit together:
+  - Weighted-sum fitness: GL and cost are scaled to a similar size and added with
+    weights (w for GL, 1 - w for cost).
+  - Constraint penalties: a diet that breaks a constraint gets a large penalty.
+  - Pareto front analysis: the GA is run for several weights, and the non-dominated
+    diets among the results are plotted as a GL versus cost trade-off.
+
+Educational example. Nutrition values are approximate and prices are in made-up units.
+It is not dietary advice.
+"""
 import random
+from pathlib import Path
+
 import matplotlib.pyplot as plt
 
 
@@ -25,7 +41,7 @@ NUM_FOODS = len(foods)
 
 
 # ==========================================
-# 2. Genetic Algorithm Parameters
+# 2. Parameters
 # ==========================================
 
 MIN_GRAM = 0
@@ -35,7 +51,29 @@ POPULATION_SIZE = 50
 GENERATIONS = 100
 
 MUTATION_RATE = 0.1
+MUTATION_STEP = 50      # standard deviation of a mutation, in grams
 CROSSOVER_RATE = 0.8
+TOURNAMENT_SIZE = 3
+ELITE_SIZE = 2          # best individuals copied unchanged to the next generation
+
+# Daily constraints
+MIN_CALORIES = 2000
+MIN_PROTEIN = 50        # grams
+MAX_FAT = 70            # grams
+
+# Typical sizes of the two objectives, used to bring them to a similar scale
+GL_SCALE = 100
+COST_SCALE = 10
+
+# A violation of 1% of a constraint costs 10 fitness points, which is more than
+# any gain in the objectives, so feasible diets always win
+PENALTY_WEIGHT = 1000
+
+# Weight given to glycemic load; the weight of cost is (1 - w)
+GL_WEIGHTS = [i / 10 for i in range(11)]
+
+SEED = 42
+OUTPUT_DIR = Path("results")
 
 
 # ==========================================
@@ -60,7 +98,7 @@ def create_population(size):
 # ==========================================
 
 def calculate_nutrition(individual):
-    """Calculate total calories, nutrients, glycemic load, and cost."""
+    """Calculate total calories, protein, fat, glycemic load, and cost."""
 
     total_calories = 0
     total_protein = 0
@@ -75,7 +113,8 @@ def calculate_nutrition(individual):
         total_calories += amount * food["calories"]
         total_protein += amount * food["protein"]
         total_fat += amount * food["fat"]
-        total_gl += amount * food["carb"] * food["gi"]
+        # glycemic load = GI * available carbohydrate (g) / 100
+        total_gl += amount * food["carb"] * food["gi"] / 100
         total_cost += amount * food["price"]
 
     return total_calories, total_protein, total_fat, total_gl, total_cost
@@ -85,50 +124,51 @@ def calculate_nutrition(individual):
 # 5. Constraint Handling and Fitness Function
 # ==========================================
 
-def constraint_penalty(individual):
-    """Penalize solutions that violate nutritional constraints."""
+def constraint_violation(individual):
+    """Total relative violation of the constraints (0 if all are met)."""
 
-    calories, protein, fat, gl, cost = calculate_nutrition(individual)
+    calories, protein, fat, _, _ = calculate_nutrition(individual)
 
-    penalty = 0
+    violation = 0
 
-    if calories < 2000:
-        penalty += (2000 - calories) * 10
+    if calories < MIN_CALORIES:
+        violation += (MIN_CALORIES - calories) / MIN_CALORIES
 
-    if protein < 50:
-        penalty += (50 - protein) * 10
+    if protein < MIN_PROTEIN:
+        violation += (MIN_PROTEIN - protein) / MIN_PROTEIN
 
-    if fat > 70:
-        penalty += (fat - 70) * 10
+    if fat > MAX_FAT:
+        violation += (fat - MAX_FAT) / MAX_FAT
 
-    return penalty
+    return violation
 
 
-def fitness(individual):
-    """Evaluate an individual using a weighted-sum fitness function."""
+def is_feasible(individual):
+    """True if the diet meets all nutritional constraints."""
+    return constraint_violation(individual) == 0
+
+
+def fitness(individual, gl_weight):
+    """Weighted-sum fitness (lower is better) with a constraint penalty."""
 
     _, _, _, gl, cost = calculate_nutrition(individual)
-    penalty = constraint_penalty(individual)
 
-    w1 = 0.5
-    w2 = 0.5
+    objective = gl_weight * gl / GL_SCALE + (1 - gl_weight) * cost / COST_SCALE
+    penalty = PENALTY_WEIGHT * constraint_violation(individual)
 
-    return w1 * gl + w2 * cost + penalty
+    return objective + penalty
 
 
 # ==========================================
 # 6. Selection
 # ==========================================
 
-def selection(population):
+def selection(population, gl_weight):
     """Select a parent using tournament selection."""
 
-    tournament_size = 3
-    candidates = random.sample(population, tournament_size)
+    candidates = random.sample(population, TOURNAMENT_SIZE)
 
-    candidates.sort(key=fitness)
-
-    return candidates[0]
+    return min(candidates, key=lambda ind: fitness(ind, gl_weight))
 
 
 # ==========================================
@@ -150,11 +190,12 @@ def crossover(parent1, parent2):
 
 
 def mutation(individual):
-    """Randomly modify food quantities based on the mutation rate."""
+    """Randomly change food quantities by a small Gaussian step."""
 
     for i in range(NUM_FOODS):
         if random.random() < MUTATION_RATE:
-            individual[i] = random.uniform(MIN_GRAM, MAX_GRAM)
+            change = random.gauss(0, MUTATION_STEP)
+            individual[i] = min(MAX_GRAM, max(MIN_GRAM, individual[i] + change))
 
     return individual
 
@@ -163,14 +204,15 @@ def mutation(individual):
 # 8. New Generation Creation
 # ==========================================
 
-def create_new_generation(population):
-    """Generate a new population using selection, crossover, and mutation."""
+def create_new_generation(population, gl_weight):
+    """Generate a new population using elitism, selection, crossover, and mutation."""
 
-    new_population = []
+    ranked = sorted(population, key=lambda ind: fitness(ind, gl_weight))
+    new_population = [ind[:] for ind in ranked[:ELITE_SIZE]]
 
     while len(new_population) < POPULATION_SIZE:
-        parent1 = selection(population)
-        parent2 = selection(population)
+        parent1 = selection(population, gl_weight)
+        parent2 = selection(population, gl_weight)
 
         child1, child2 = crossover(parent1, parent2)
 
@@ -183,6 +225,22 @@ def create_new_generation(population):
             new_population.append(child2)
 
     return new_population
+
+
+def run_ga(gl_weight):
+    """Run the genetic algorithm for one weight; return the best diet and its history."""
+
+    population = create_population(POPULATION_SIZE)
+    best_fitness_history = []
+
+    for _ in range(GENERATIONS):
+        population = create_new_generation(population, gl_weight)
+        best = min(population, key=lambda ind: fitness(ind, gl_weight))
+        best_fitness_history.append(fitness(best, gl_weight))
+
+    best = min(population, key=lambda ind: fitness(ind, gl_weight))
+
+    return best, best_fitness_history
 
 
 # ==========================================
@@ -201,15 +259,15 @@ def dominates(ind1, ind2):
     return better_or_equal and strictly_better
 
 
-def pareto_front(population):
-    """Extract non-dominated solutions from the population."""
+def pareto_front(solutions):
+    """Extract non-dominated solutions from a list of diets."""
 
     front = []
 
-    for ind in population:
+    for ind in solutions:
         dominated = False
 
-        for other in population:
+        for other in solutions:
             if dominates(other, ind):
                 dominated = True
                 break
@@ -220,23 +278,41 @@ def pareto_front(population):
     return front
 
 
-def plot_pareto(front):
-    """Visualize the Pareto front for glycemic load and cost."""
+def plot_pareto(solutions, front):
+    """Plot all feasible results and the Pareto front for glycemic load and cost."""
 
-    gl_values = []
-    cost_values = []
+    def gl_cost(diets):
+        values = [calculate_nutrition(ind) for ind in diets]
+        return [v[4] for v in values], [v[3] for v in values]
 
-    for ind in front:
-        _, _, _, gl, cost = calculate_nutrition(ind)
+    cost_all, gl_all = gl_cost(solutions)
+    cost_front, gl_front = gl_cost(front)
 
-        gl_values.append(gl)
-        cost_values.append(cost)
+    # draw the front as a line, ordered by cost
+    order = sorted(range(len(front)), key=lambda i: cost_front[i])
+    cost_line = [cost_front[i] for i in order]
+    gl_line = [gl_front[i] for i in order]
 
     plt.figure()
-    plt.scatter(cost_values, gl_values, color="red")
-    plt.title("Pareto Front: GL vs Cost")
+    plt.scatter(cost_all, gl_all, color="lightgray", label="all feasible results")
+    plt.plot(cost_line, gl_line, "o-", color="red", label="Pareto front")
+    plt.title("Pareto Front: Glycemic Load vs Cost")
     plt.xlabel("Cost")
     plt.ylabel("Glycemic Load")
+    plt.legend()
+    plt.savefig(OUTPUT_DIR / "pareto_front.png", dpi=150)
+    plt.show()
+
+
+def plot_convergence(history, gl_weight):
+    """Plot the best fitness in each generation."""
+
+    plt.figure()
+    plt.plot(history)
+    plt.title(f"GA Convergence (GL weight {gl_weight})")
+    plt.xlabel("Generation")
+    plt.ylabel("Best Fitness")
+    plt.savefig(OUTPUT_DIR / "convergence.png", dpi=150)
     plt.show()
 
 
@@ -252,7 +328,7 @@ def print_readable_diet(individual):
     for i in range(NUM_FOODS):
         amount = individual[i]
 
-        if amount > 0:
+        if amount > 0.05:
             print(f"{foods[i]['name']}: {amount:.1f} g")
 
     calories, protein, fat, gl, cost = calculate_nutrition(individual)
@@ -271,51 +347,46 @@ def print_readable_diet(individual):
 
 if __name__ == "__main__":
 
-    # Initialize the population
-    population = create_population(POPULATION_SIZE)
+    random.seed(SEED)
+    OUTPUT_DIR.mkdir(exist_ok=True)
 
-    best_fitness_history = []
+    # Run the genetic algorithm once for each weight
+    results = {}
+    histories = {}
 
-    # Run the genetic algorithm
-    for generation in range(GENERATIONS):
+    for gl_weight in GL_WEIGHTS:
+        best, history = run_ga(gl_weight)
+        results[gl_weight] = best
+        histories[gl_weight] = history
 
-        population = create_new_generation(population)
-
-        best = min(population, key=fitness)
-        best_fitness_history.append(fitness(best))
-
+        _, _, _, gl, cost = calculate_nutrition(best)
         print(
-            f"Generation {generation + 1} | "
-            f"Best Fitness: {fitness(best):.2f}"
+            f"GL weight {gl_weight:.1f} | GL {gl:7.2f} | Cost {cost:6.2f} | "
+            f"Feasible: {is_feasible(best)}"
         )
 
-    # Find the best solution in the final population
-    best = min(population, key=fitness)
+    # Keep only diets that meet all constraints
+    feasible = [ind for ind in results.values() if is_feasible(ind)]
 
-    print("\nBest Solution Found:")
-    print(best)
+    # Extract the Pareto-optimal diets
+    front = pareto_front(feasible)
 
-    # Plot the fitness convergence
-    plt.figure()
-    plt.plot(best_fitness_history)
-    plt.title("GA Convergence")
-    plt.xlabel("Generation")
-    plt.ylabel("Best Fitness")
-    plt.show()
+    print(f"\nFeasible results: {len(feasible)} of {len(results)}")
+    print(f"Number of Pareto solutions: {len(front)}")
 
-    # Extract and visualize Pareto-optimal solutions
-    front = pareto_front(population)
+    plot_convergence(histories[0.5], 0.5)
+    plot_pareto(feasible, front)
 
-    print(f"\nNumber of Pareto solutions: {len(front)}")
+    # Display three example diets: the cheapest and the lowest-GL diet among all
+    # feasible results, and the diet found with equal weights
+    cheapest = min(feasible, key=lambda ind: calculate_nutrition(ind)[4])
+    lowest_gl = min(feasible, key=lambda ind: calculate_nutrition(ind)[3])
 
-    plot_pareto(front)
+    print("\n--- Lowest cost ---")
+    print_readable_diet(cheapest)
 
-    # Display the best diet plan
-    print_readable_diet(best)
+    print("\n--- Equal weights (GL weight 0.5) ---")
+    print_readable_diet(results[0.5])
 
-    # Display the first five Pareto solutions
-    print("\n--- Some Pareto Diets ---")
-
-    for i, ind in enumerate(front[:5]):
-        print(f"\nPareto Diet {i + 1}:")
-        print_readable_diet(ind)
+    print("\n--- Lowest glycemic load ---")
+    print_readable_diet(lowest_gl)
